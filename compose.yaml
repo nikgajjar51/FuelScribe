@@ -1,0 +1,24 @@
+services:
+  fuelscribe-bot:
+    build: .
+    container_name: fuelscribe-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      LUBELOGGER_BASE_URL: ${LUBELOGGER_BASE_URL:-http://host.docker.internal:8080}
+      TZ: ${TZ:-America/New_York}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - fuelscribe-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  fuelscribe-data:

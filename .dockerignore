@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+!.env.example
+secrets/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/
+tmp/
