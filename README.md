@@ -67,10 +67,14 @@ Telegram bots have group privacy settings. The intended interaction is to tag th
 
 ## Setup
 
-1. Copy `.env.example` to `.env` on the machine where you deploy the bot. Set the Telegram token locally.
-2. Start the bot in setup mode, then send `/id` in the family group (or `/id@YourBotName`) to get the chat and your sender IDs. Put those IDs in `.env` and restart the bot. Do not add the populated `.env` to Git.
-3. In LubeLogger, create an API key with Editor permission scoped to the 2021 Honda Passport if available. Put it in `LUBELOGGER_API_KEY` locally.
-4. After allowlists are set, send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to get the vehicle list. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and restart.
+For a local Docker Compose deployment, copy `.env.example` to `.env` and fill in the values there. Do not add the populated `.env` to Git.
+
+For Portainer, deploy `compose.yaml` as a stack and add the variables from `.env.example` under the stack's **Environment variables**. The Compose file passes these values into the container and does not require an `.env` file. `TELEGRAM_BOT_TOKEN` is required to start; you can initially leave the chat/user allowlists and LubeLogger settings blank to retrieve IDs with `/id`.
+
+1. Set `TELEGRAM_BOT_TOKEN` and start the bot.
+2. Send `/id` in the family group (or `/id@YourBotName`) to get the chat and your sender IDs. Set `TELEGRAM_ALLOWED_CHAT_ID` and `TELEGRAM_ALLOWED_USER_IDS` in the local `.env` or Portainer stack, then redeploy.
+3. In LubeLogger, create an API key with Editor permission scoped to the 2021 Honda Passport if available. Set `LUBELOGGER_API_KEY` in the local `.env` or Portainer stack.
+4. Send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to get the vehicle list. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and redeploy.
 5. Send a receipt photo. If mileage is not legible on it, reply with `odo 82155` or send a dashboard photo captioned `odo`. Correct other values with `gallons=12.4 total=43.20 date=2026-12-11`. Choose full or partial tank to confirm.
 
 Fuel logging requires an odometer value in LubeLogger's API. Fuel records are not created until mileage is supplied and the user confirms full/partial tank status. Dashboard-only photos can be confirmed as odometer records. Receipt photos are currently processed and deleted locally but are not attached to the LubeLogger record.
@@ -98,4 +102,4 @@ The timeline is milestone-based rather than calendar-dated. Implementation is in
 
 The bot code now supports Telegram long polling, group and sender allowlists, local Tesseract OCR, temporary photo cleanup, editable persistent drafts, manual mileage from text or dashboard photo, full/partial tank confirmation, and LubeLogger fuel/odometer API calls. A draft is claimed once before submission; uncertain requests are not retried automatically. It has not been run against your Pi or actual API key. The actual OCR quality and API response should be confirmed during local deployment.
 
-No Telegram token, group/user IDs, LubeLogger API key, or vehicle ID has been configured. Copy `.env.example` to `.env` and fill values locally; never commit or paste the populated secrets file.
+No Telegram token, group/user IDs, LubeLogger API key, or vehicle ID has been configured. For Portainer, enter values in the stack environment; for local Compose, use an untracked `.env` file. Never commit or paste populated secrets.

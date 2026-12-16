@@ -3,10 +3,15 @@ services:
     build: .
     container_name: fuelscribe-bot
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in the stack environment}
+      TELEGRAM_ALLOWED_CHAT_ID: ${TELEGRAM_ALLOWED_CHAT_ID:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
       LUBELOGGER_BASE_URL: ${LUBELOGGER_BASE_URL:-http://host.docker.internal:8080}
+      LUBELOGGER_API_KEY: ${LUBELOGGER_API_KEY:-}
+      LUBELOGGER_VEHICLE_ID: ${LUBELOGGER_VEHICLE_ID:-}
+      OCR_LANGUAGE: ${OCR_LANGUAGE:-eng}
+      POLL_TIMEOUT_SECONDS: ${POLL_TIMEOUT_SECONDS:-25}
       TZ: ${TZ:-America/New_York}
     extra_hosts:
       - "host.docker.internal:host-gateway"
