@@ -9,6 +9,8 @@ RUN apt-get update \
     && groupadd --system fuelscribe \
     && useradd --system --gid fuelscribe --home-dir /app fuelscribe
 
+RUN pip install --no-cache-dir Pillow
+
 WORKDIR /app
 COPY app.py draft_store.py records.py /app/
 RUN mkdir -p /data \
