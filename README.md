@@ -77,6 +77,34 @@ For Portainer, deploy `compose.yaml` as a stack and add the variables from `.env
 4. Send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to get the vehicle list. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and redeploy.
 5. Send a receipt photo. If mileage is not legible on it, reply with `odo 82155` or send a dashboard photo captioned `odo`. Correct other values with `gallons=12.4 total=43.20 date=2026-12-11`. Choose full or partial tank to confirm.
 
+## Telegram command and message guide
+
+Slash commands may be sent as `/command` or, in a group, `/command@YourBotName`.
+
+| Command / action | What it does |
+| --- | --- |
+| `/start` or `/help` | Shows how to submit receipt and odometer photos, correct values, and confirm a draft. |
+| `/id` | Shows the current chat ID and your Telegram user ID for setup. It works before the allowlists are configured. |
+| `/status` | Reports whether the LubeLogger URL, API key, and vehicle ID are configured. It checks that values are present; it does not test that the API connection succeeds. |
+| `/vehicles` | Lists LubeLogger vehicles as `ID: year make model`; use the number before the colon for `LUBELOGGER_VEHICLE_ID`. Requires LubeLogger URL and API key. |
+| Confirmation buttons | A fuel draft can be saved with **Confirm · full tank** or **Confirm · partial** once required values are present. An odometer-only draft has **Confirm** and **Cancel** buttons. |
+
+### Submitting photos and correcting values
+
+- **Fuel receipt:** Send a clear receipt photo. In a group, tag the bot in the caption or reply to one of its messages so it receives the photo. The bot reads the receipt and replies with a draft to review.
+- **Mileage with a receipt:** Include it in the caption, for example `odo 82155`, or reply to the draft with that text. You can also add other corrections in the same reply.
+- **Odometer/dashboard photo:** Send the photo with the exact caption `odo`, `odometer`, `odo photo`, or `odometer photo`. The bot reads a likely mileage and asks you to confirm it. If it is attached to a pending receipt draft, the detected mileage is added to that draft for review.
+- **Manual corrections:** Reply to your latest pending fuel draft with one or more `key=value` fields. Recognized fields and aliases are:
+
+  - Gallons: `gallons=12.4` (also `gal=12.4` or `fuel=12.4`)
+  - Total cost: `total=43.20` (also `cost=43.20` or `amount=43.20`)
+  - Odometer: `odo=82155` (also `odometer=82155` or `mileage=82155`; plain `odo 82155` also works)
+  - Date: `date=2026-12-16` (YYYY-MM-DD)
+  - Station: `station=Shell` (also `merchant=Shell`)
+  - Tank fill: `tank=full` or `tank=partial` (plain `full tank` or `partial` also works)
+
+Example correction reply: `gallons=12.4 total=43.20 odo=82155 date=2026-12-16 station=Shell tank=full`. The bot updates the draft preview; nothing is written to LubeLogger until you press a confirmation button. There is no `/cancel` command; cancel a draft with its **Cancel** button.
+
 Fuel logging requires an odometer value in LubeLogger's API. Fuel records are not created until mileage is supplied and the user confirms full/partial tank status. Dashboard-only photos can be confirmed as odometer records. Receipt photos are currently processed and deleted locally but are not attached to the LubeLogger record.
 
 ## Timeline / milestones
