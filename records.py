@@ -13,7 +13,13 @@ from typing import Any
 
 
 def _normalize_money(value: str) -> str | None:
-    normalized = value.replace(",", ".")
+    normalized = re.sub(r"[^\d.,]", "", value)
+    if "," in normalized and "." in normalized:
+        normalized = normalized.replace(",", "")
+    elif re.fullmatch(r"\d{1,3}(?:,\d{3})+", normalized):
+        normalized = normalized.replace(",", "")
+    else:
+        normalized = normalized.replace(",", ".")
     try:
         amount = Decimal(normalized)
     except InvalidOperation:
@@ -27,6 +33,7 @@ def _date_from_text(text: str) -> str | None:
     patterns = (
         (r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b", ("%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%m-%d-%y")),
         (r"\b(\d{4}-\d{2}-\d{2})\b", ("%Y-%m-%d",)),
+        (r"\b([A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})\b", ("%B %d, %Y", "%B %d %Y", "%b %d, %Y", "%b %d %Y")),
     )
     for regex, formats in patterns:
         match = re.search(regex, text)
@@ -48,12 +55,13 @@ def parse_manual_values(caption: str) -> dict[str, str]:
         "date": "date", "station": "station", "merchant": "station",
         "partial": "tank", "tank": "tank", "full": "tank",
     }
-    for match in re.finditer(r"\b([a-z]+)\s*[:=]\s*(.*?)(?=\s+[a-z]+\s*[:=]|[,;\n]|$)", caption, re.IGNORECASE):
+    for match in re.finditer(r"\b([a-z]+)\s*[:=]\s*(.*?)(?=(?:[,;]\s*|\s+)[a-z]+\s*[:=]|\n|$)", caption, re.IGNORECASE):
         key = aliases.get(match.group(1).lower())
         raw = match.group(2).strip()
         if key == "gallons":
             try:
-                amount = Decimal(raw.lower().replace(",", ".").replace("gal", "").strip())
+                number = re.sub(r"\s*(?:gallons?|gals?|gal)\s*$", "", raw.lower()).strip()
+                amount = Decimal(number.replace(",", "."))
                 if Decimal("0") < amount <= Decimal("100"):
                     values[key] = format(amount.normalize(), "f")
             except InvalidOperation:

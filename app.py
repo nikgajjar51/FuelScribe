@@ -16,6 +16,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageFilter, ImageOps
+
 from draft_store import DraftStore
 from records import LubeLoggerClient, parse_manual_values, parse_odometer_photo, parse_receipt
 
@@ -31,6 +33,9 @@ BOT_USERNAME = ""
 STORE: DraftStore
 ALLOWED_CHAT = ""
 ALLOWED_USERS: set[int] = set()
+ALLOWED_THREAD_ID = ""
+# Poll updates are handled sequentially, so this keeps each reply in its source topic.
+ACTIVE_THREAD_ID: int | None = None
 OCR_LANGUAGE = "eng"
 
 
@@ -72,9 +77,11 @@ def api_request(method: str, payload: dict[str, Any] | None = None) -> Any:
     return parsed.get("result")
 
 
-# Send a chat message, optionally as a reply with inline buttons.
+# Send a message and route it into the active forum topic when one is set.
 def send_message(chat_id: int, text: str, reply_to: int | None = None, keyboard: dict[str, Any] | None = None) -> None:
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if ACTIVE_THREAD_ID is not None:
+        payload["message_thread_id"] = ACTIVE_THREAD_ID
     if reply_to is not None:
         payload["reply_to_message_id"] = reply_to
         payload["allow_sending_without_reply"] = True
@@ -122,6 +129,8 @@ def authorized_callback(query: dict[str, Any]) -> bool:
     sender = query.get("from", {})
     return (
         str(message.get("chat", {}).get("id", "")) == ALLOWED_CHAT
+        and bool(ALLOWED_THREAD_ID)
+        and str(message.get("message_thread_id", "")) == ALLOWED_THREAD_ID
         and isinstance(sender.get("id"), int)
         and sender["id"] in ALLOWED_USERS
         and not sender.get("is_bot", False)
@@ -162,18 +171,64 @@ def download_photo(photo_sizes: list[dict[str, Any]]) -> Path:
         handle.close()
 
 
-# Run local Tesseract OCR and return recognized text.
+# Prepare grayscale and high-contrast image variants for local receipt OCR.
+def prepare_ocr_variants(image_path: Path) -> list[Path]:
+    with Image.open(image_path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+    image = ImageOps.grayscale(image)
+    width, height = image.size
+    scale = min(3.0, max(1.0, 1800 / max(width, 1)))
+    if scale > 1:
+        image = image.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
+    image = ImageOps.autocontrast(image, cutoff=1).filter(ImageFilter.MedianFilter(size=3))
+    threshold = image.point(lambda pixel: 255 if pixel >= 165 else 0)
+
+    variants: list[Path] = []
+    for variant in (image, threshold):
+        handle = tempfile.NamedTemporaryFile(prefix="fuelscribe-ocr-", suffix=".png", delete=False)
+        handle.close()
+        variant.save(handle.name, format="PNG")
+        variants.append(Path(handle.name))
+    return variants
+
+
+# Run multiple Tesseract layouts and prefer the pass that finds receipt fields.
 def run_ocr(image_path: Path) -> str:
-    result = subprocess.run(
-        ["tesseract", str(image_path), "stdout", "-l", OCR_LANGUAGE],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode != 0:
+    variants = prepare_ocr_variants(image_path)
+    candidates: list[str] = []
+    try:
+        for variant in variants:
+            for page_mode in ("6", "11"):
+                result = subprocess.run(
+                    ["tesseract", str(variant), "stdout", "-l", OCR_LANGUAGE, "--psm", page_mode, "-c", "preserve_interword_spaces=1"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    candidates.append(result.stdout.strip())
+    finally:
+        for variant in variants:
+            try:
+                variant.unlink()
+            except OSError:
+                LOG.warning("Temporary OCR image cleanup failed")
+
+    if not candidates:
         raise RuntimeError("Local OCR could not read the image")
-    return result.stdout.strip()
+
+    def score(text: str) -> tuple[int, int]:
+        lowered = text.lower()
+        field_hits = sum((
+            bool(re.search(r"\b(?:gal|gallons?)\b", lowered)),
+            bool(re.search(r"\btotal\b", lowered)),
+            bool(re.search(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b", text)),
+            bool(re.search(r"\$\s*\d", text)),
+        ))
+        return field_hits, len(text)
+
+    return max(candidates, key=score)
 
 
 # Recognize captions that explicitly mark an image as an odometer photo.
@@ -181,21 +236,43 @@ def is_odometer_photo(caption: str) -> bool:
     return bool(re.match(r"^\s*(?:/|@\w+\s+)?(?:odo|odometer)(?:\s+photo)?\s*$", caption, re.IGNORECASE))
 
 
-# Format a fuel draft and expose confirmation buttons only when required data exists.
+# Build vehicle selection buttons while keeping callback data within Telegram's compact format.
+def vehicle_selection_rows(options: list[dict[str, Any]]) -> list[list[dict[str, str]]]:
+    buttons = [
+        {"text": str(option["label"])[:48], "callback_data": f"vehicle-{int(option['id'])}"}
+        for option in options
+    ]
+    return [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+
+
+# Format a fuel draft and gate confirmation on its fields and chosen vehicle.
 def fuel_preview(values: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     date_value = values.get("date")
     date_source = values.get("date_source")
-    rows = ["Fuel receipt draft — check the values before saving:"]
-    rows.append(f"Date: {date_value or 'NEEDED'}" + (" (today; not read from receipt)" if date_source == "today" else ""))
+    vehicle_name = values.get("vehicle_label")
+    rows = ["Fuel-up — review and edit by replying with labeled lines:"]
+    rows.append(f"Vehicle: {vehicle_name or 'choose below'}")
+    rows.append(f"Date: {date_value or 'not read'}" + (" (using today; not read from receipt)" if date_source == "today" else ""))
     rows.append(f"Station: {values.get('station') or 'not read'}")
-    rows.append(f"Fuel: {values.get('gallons') or 'NEEDED'} gallons")
-    rows.append(f"Total: ${values.get('total') or 'NEEDED'}")
-    rows.append(f"Odometer: {values.get('odometer') or 'NEEDED'}")
+    rows.append(f"Fuel: {values.get('gallons') or 'not read'} gallons")
+    rows.append(f"Total paid: ${values.get('total') or 'not read'}")
+    rows.append(f"Odometer: {values.get('odometer') or 'not read'} mi")
     rows.append(f"Tank: {values.get('tank') or 'choose below'}")
     needed = [key for key in ("gallons", "total", "odometer", "date") if not values.get(key)]
+    options = values.get("vehicle_options", [])
+    if not values.get("vehicle_id") and options:
+        rows.append("Choose the vehicle for this fill-up:")
+        keyboard_rows = vehicle_selection_rows(options)
+        keyboard_rows.append([{"text": "Cancel", "callback_data": "cancel"}])
+        return "\n".join(rows), {"inline_keyboard": keyboard_rows}
+    if not values.get("vehicle_id"):
+        rows.append("Vehicle selection is unavailable. Check LubeLogger settings, then send the receipt again.")
+        keyboard = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "cancel"}]]}
+        return "\n".join(rows), keyboard
     if needed:
-        rows.append("Reply with corrections, e.g. gallons=12.4 total=43.20 odo=82155 date=2026-12-11. You can also send an odometer photo captioned odo.")
-        return "\n".join(rows), None
+        rows.append("Reply to this message with any corrections, for example:\nFuel: 12.4 gallons\nTotal: $45.39\nOdometer: 82,155\nDate: Dec 16, 2026\nStation: Shell")
+        keyboard = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "cancel"}]]}
+        return "\n".join(rows), keyboard
     if values.get("tank") in {"full", "partial"}:
         action = values["tank"]
         choice = [{"text": f"Confirm · {action} tank", "callback_data": action}]
@@ -223,12 +300,70 @@ def show_fuel_draft(draft_id: str, chat_id: int, message_id: int | None = None) 
     send_message(chat_id, text, message_id, keyboard)
 
 
+# Build vehicle choices from LubeLogger, using the old configured ID only as a fallback.
+def attach_vehicle_options(payload: dict[str, Any]) -> None:
+    options: list[dict[str, Any]] = []
+    try:
+        for vehicle in lube_api().vehicles():
+            raw_id = vehicle.get("id", vehicle.get("vehicleId"))
+            try:
+                vehicle_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if vehicle_id > 0:
+                options.append({"id": vehicle_id, "label": vehicle_name(vehicle)})
+    except (RuntimeError, ValueError) as exc:
+        LOG.warning("Unable to load vehicle choices for draft: %s", exc)
+
+    if len(options) == 1:
+        payload["vehicle_id"] = options[0]["id"]
+        payload["vehicle_label"] = options[0]["label"]
+    elif len(options) > 1:
+        payload["vehicle_options"] = options
+    else:
+        fallback = os.getenv("LUBELOGGER_VEHICLE_ID", "").strip()
+        if fallback.isdigit() and int(fallback) > 0:
+            payload["vehicle_id"] = int(fallback)
+            payload["vehicle_label"] = f"Vehicle {fallback} (configured default)"
+
+
+# Show an odometer draft with a vehicle picker when LubeLogger has multiple cars.
+def show_odometer_draft(draft_id: str, chat_id: int, message_id: int | None = None) -> None:
+    draft = STORE.get(draft_id)
+    if not draft or draft["status"] != "pending":
+        return
+    payload = draft["payload"]
+    rows = ["Odometer entry — please review:", f"Reading: {int(payload['odometer']):,} mi"]
+    if payload.get("vehicle_label"):
+        rows.append(f"Vehicle: {payload['vehicle_label']}")
+    options = payload.get("vehicle_options", [])
+    if not payload.get("vehicle_id") and options:
+        rows.append("Which vehicle is this mileage for?")
+        keyboard_rows = vehicle_selection_rows(options)
+        for row in keyboard_rows:
+            for button in row:
+                button["callback_data"] += ":" + draft_id
+        keyboard_rows.append([{"text": "Cancel", "callback_data": f"cancel:{draft_id}"}])
+    elif payload.get("vehicle_id"):
+        keyboard_rows = [[
+            {"text": "Confirm odometer", "callback_data": f"odo:{draft_id}"},
+            {"text": "Cancel", "callback_data": f"cancel:{draft_id}"},
+        ]]
+    else:
+        rows.append("Vehicle selection is unavailable. Check LubeLogger settings, then send the dashboard photo again.")
+        keyboard_rows = [[{"text": "Cancel", "callback_data": f"cancel:{draft_id}"}]]
+    send_message(chat_id, "\n".join(rows), message_id, {"inline_keyboard": keyboard_rows} if keyboard_rows else None)
+
+
 # Parse receipt OCR and save the resulting fuel draft for user review.
 def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int) -> None:
     chat_id = message["chat"]["id"]
     sender_id = message["from"]["id"]
     caption = message.get("caption", "")
     values = parse_receipt(ocr_text, caption)
+    if isinstance(message.get("message_thread_id"), int):
+        values["telegram_thread_id"] = message["message_thread_id"]
+    attach_vehicle_options(values)
     draft_id = STORE.create(uuid.uuid4().hex[:24], chat_id, sender_id, "fuel", values, update_id)
     show_fuel_draft(draft_id, chat_id, message.get("message_id"))
 
@@ -254,12 +389,11 @@ def create_odometer_draft(message: dict[str, Any], ocr_text: str, update_id: int
         return
     draft_id = uuid.uuid4().hex[:24]
     payload = {"odometer": candidates[0]}
+    if isinstance(message.get("message_thread_id"), int):
+        payload["telegram_thread_id"] = message["message_thread_id"]
+    attach_vehicle_options(payload)
     draft_id = STORE.create(draft_id, chat_id, sender_id, "odometer", payload, update_id)
-    keyboard = {"inline_keyboard": [[
-        {"text": f"Confirm {candidates[0]}", "callback_data": f"odo:{draft_id}"},
-        {"text": "Cancel", "callback_data": f"cancel:{draft_id}"},
-    ]]}
-    send_message(chat_id, f"Possible dashboard reading: {candidates[0]} miles. Confirm to add an odometer record.", message.get("message_id"), keyboard)
+    show_odometer_draft(draft_id, chat_id, message.get("message_id"))
 
 
 # Apply recognized manual corrections to the sender's latest pending fuel draft.
@@ -273,6 +407,8 @@ def merge_text_into_draft(message: dict[str, Any], text: str) -> bool:
         return False
     payload = draft["payload"]
     payload.update(changes)
+    if "date" in changes:
+        payload.pop("date_source", None)
     STORE.update_payload(draft["id"], payload)
     show_fuel_draft(draft["id"], message["chat"]["id"], message.get("message_id"))
     return True
@@ -286,28 +422,26 @@ def lube_api() -> LubeLoggerClient:
 
 
 # Return the configured client and validate its selected vehicle ID.
-def lube_client() -> tuple[LubeLoggerClient, int]:
-    client = lube_api()
-    vehicle_id = int(required_env("LUBELOGGER_VEHICLE_ID"))
-    if vehicle_id <= 0:
-        raise RuntimeError("LUBELOGGER_VEHICLE_ID must be a positive integer")
-    return client, vehicle_id
-
-
 # Create a readable vehicle name using whichever API fields are available.
-def vehicle_label(vehicle: dict[str, Any]) -> str:
-    identifier = vehicle.get("id", vehicle.get("vehicleId", "?"))
+def vehicle_name(vehicle: dict[str, Any]) -> str:
     year = vehicle.get("year", "")
     make = vehicle.get("make", "")
     model = vehicle.get("model", "")
     name = " ".join(str(value) for value in (year, make, model) if value)
     if not name:
         name = str(vehicle.get("name", vehicle.get("vehicleName", "Vehicle")))
-    return f"{identifier}: {name}"
+    return name
+
+
+# Include the numeric LubeLogger ID in the vehicle list used during setup.
+def vehicle_label(vehicle: dict[str, Any]) -> str:
+    identifier = vehicle.get("id", vehicle.get("vehicleId", "?"))
+    return f"{identifier}: {vehicle_name(vehicle)}"
 
 
 # Validate a confirmation action and safely write or cancel its stored draft.
 def process_callback(query: dict[str, Any]) -> None:
+    global ACTIVE_THREAD_ID
     query_id = query.get("id", "")
     if not authorized_callback(query):
         answer_callback(query_id, "Not authorized")
@@ -319,9 +453,11 @@ def process_callback(query: dict[str, Any]) -> None:
     if not isinstance(chat_id, int) or not isinstance(sender_id, int):
         answer_callback(query_id, "Invalid confirmation")
         return
-    # Callback data is action:draft-id, allowing one handler for all draft buttons.
+    thread_value = message.get("message_thread_id")
+    ACTIVE_THREAD_ID = thread_value if isinstance(thread_value, int) else None
+    # Callback data is action:draft-id; vehicle picker actions include an ID in the action.
     parts = data.split(":")
-    if len(parts) != 2 or parts[0] not in {"full", "partial", "odo", "cancel"}:
+    if len(parts) != 2:
         answer_callback(query_id, "Invalid confirmation")
         return
     action, draft_id = parts
@@ -329,16 +465,46 @@ def process_callback(query: dict[str, Any]) -> None:
     if not draft or draft["status"] != "pending":
         answer_callback(query_id, "Draft expired or already handled")
         return
+    if draft["chat_id"] != chat_id or draft["sender_id"] != sender_id:
+        answer_callback(query_id, "This draft belongs to another user")
+        return
+    if ACTIVE_THREAD_ID is None:
+        stored_thread = draft["payload"].get("telegram_thread_id")
+        ACTIVE_THREAD_ID = stored_thread if isinstance(stored_thread, int) else None
+    vehicle_match = re.fullmatch(r"vehicle-(\d+)", action)
+    if vehicle_match:
+        vehicle_id = int(vehicle_match.group(1))
+        option = next((item for item in draft["payload"].get("vehicle_options", []) if int(item["id"]) == vehicle_id), None)
+        if option is None:
+            answer_callback(query_id, "That vehicle is not available for this draft")
+            return
+        payload = draft["payload"]
+        payload["vehicle_id"] = vehicle_id
+        payload["vehicle_label"] = option["label"]
+        STORE.update_payload(draft_id, payload)
+        answer_callback(query_id, "Vehicle selected")
+        if draft["kind"] == "fuel":
+            show_fuel_draft(draft_id, chat_id)
+        else:
+            show_odometer_draft(draft_id, chat_id)
+        return
+    if action not in {"full", "partial", "odo", "cancel"}:
+        answer_callback(query_id, "Invalid confirmation")
+        return
     if action == "cancel":
         STORE.cancel(draft_id, sender_id, chat_id)
         answer_callback(query_id, "Cancelled")
         send_message(chat_id, "Draft cancelled.")
         return
     try:
-        client, vehicle_id = lube_client()
+        client = lube_api()
+        configured_vehicle_id = draft["payload"].get("vehicle_id") or os.getenv("LUBELOGGER_VEHICLE_ID", "").strip()
+        vehicle_id = int(configured_vehicle_id)
+        if vehicle_id <= 0:
+            raise ValueError("Vehicle must be selected")
     except (RuntimeError, ValueError):
         answer_callback(query_id, "LubeLogger is not configured")
-        send_message(chat_id, "Not saved: LubeLogger settings are incomplete. Configure its base URL, Editor API key, and vehicle ID in the local .env file.")
+        send_message(chat_id, "Not saved: select a vehicle and check the LubeLogger URL and API key in the stack settings.")
         return
     claimed = STORE.claim(draft_id, sender_id, chat_id)
     if not claimed:
@@ -381,16 +547,30 @@ def process_callback(query: dict[str, Any]) -> None:
 
 # Route an incoming Telegram message to commands, corrections, or photo intake.
 def handle_message(message: dict[str, Any], update_id: int) -> None:
+    global ACTIVE_THREAD_ID
     chat_id = message.get("chat", {}).get("id")
     message_id = message.get("message_id")
     if not isinstance(chat_id, int):
         return
+    thread_value = message.get("message_thread_id")
+    ACTIVE_THREAD_ID = thread_value if isinstance(thread_value, int) else None
     text = (message.get("text") or "").strip()
     command = telegram_command(text)
+    if ALLOWED_THREAD_ID:
+        if str(thread_value or "") != ALLOWED_THREAD_ID:
+            LOG.info("Ignoring Telegram message outside the configured forum topic")
+            return
+    elif command != "id":
+        LOG.info("Ignoring Telegram message until the bot's forum topic is configured")
+        return
     # /id intentionally bypasses the allowlist so setup can discover the intended chat/user IDs.
     if command == "id":
+        if ALLOWED_CHAT and str(chat_id) != ALLOWED_CHAT:
+            LOG.info("Ignoring /id outside the configured group")
+            return
         sender_id = message.get("from", {}).get("id", "unknown")
-        send_message(chat_id, f"Setup IDs — chat ID: {chat_id}; your user ID: {sender_id}. Put the chat ID in TELEGRAM_ALLOWED_CHAT_ID and your user ID in TELEGRAM_ALLOWED_USER_IDS.", message_id)
+        topic_id = thread_value if isinstance(thread_value, int) else "not in a forum topic"
+        send_message(chat_id, f"Setup IDs — chat ID: {chat_id}; your user ID: {sender_id}; topic ID: {topic_id}. Set TELEGRAM_ALLOWED_THREAD_ID to the topic ID where this command was sent.", message_id)
         return
     denial = message_denial_reason(message)
     if denial:
@@ -404,8 +584,8 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
             chat_id,
             "Send a gas-receipt photo (in a group, tag this bot in the caption or reply to one of its messages). "
             "Include mileage as odo 82155 in the caption or a reply. Caption a dashboard photo with odo. "
-            "For corrections, reply with gallons=12.4 total=43.20 odo=82155 date=2026-12-11. "
-            "I preview records and only save when you confirm. Use /status to check settings and /vehicles to list cars.",
+            "To edit, reply with readable lines such as Fuel: 12.4 gallons, Total: $45.39, Odometer: 82,155, Date: Dec 16, 2026. "
+            "Choose the vehicle and tank status, then confirm to save. Use /status to check settings and /vehicles to list cars.",
             message_id,
         )
         return
@@ -416,9 +596,10 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
         send_message(
             chat_id,
             "FuelScribe status: access allowed. "
+            f"topic lock: {'set' if ALLOWED_THREAD_ID else 'not set'}; "
             f"LubeLogger URL: {'set' if base_configured else 'missing'}; "
             f"API key: {'set' if key_configured else 'missing'}; "
-            f"vehicle ID: {'set' if vehicle_configured else 'missing'}.",
+            f"default vehicle ID: {'set' if vehicle_configured else 'not needed when vehicle selection is available'}.",
             message_id,
         )
         return
@@ -426,10 +607,10 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
         try:
             vehicles = lube_api().vehicles()
             summary = "\n".join(vehicle_label(vehicle) for vehicle in vehicles)
-            send_message(chat_id, "LubeLogger vehicles:\n" + (summary or "No vehicles returned."), message_id)
+            send_message(chat_id, "LubeLogger vehicles (ID: name):\n" + (summary or "No vehicles returned.") + "\nThe bot selects the only vehicle automatically or asks you to choose when there are several.", message_id)
         except (RuntimeError, ValueError) as exc:
             LOG.warning("LubeLogger vehicle lookup failed: %s", exc)
-            send_message(chat_id, "I couldn't read LubeLogger vehicles. Check its base URL and API key in the local .env file.", message_id)
+            send_message(chat_id, "I couldn't read LubeLogger vehicles. Check its base URL and API key in the stack settings.", message_id)
         return
     if command is not None or text.startswith("/"):
         send_message(chat_id, "Use `/help` for supported receipt and mileage formats.", message_id)
@@ -465,9 +646,10 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
 
 # Load configuration, verify dependencies, and continuously poll Telegram updates.
 def main() -> None:
-    global TOKEN, BOT_USERNAME, STORE, ALLOWED_CHAT, ALLOWED_USERS, OCR_LANGUAGE
+    global TOKEN, BOT_USERNAME, STORE, ALLOWED_CHAT, ALLOWED_USERS, ALLOWED_THREAD_ID, OCR_LANGUAGE
     TOKEN = required_env("TELEGRAM_BOT_TOKEN")
     ALLOWED_CHAT = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
+    ALLOWED_THREAD_ID = os.getenv("TELEGRAM_ALLOWED_THREAD_ID", "").strip()
     raw_users = os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip()
     ALLOWED_USERS = {int(item.strip()) for item in raw_users.split(",") if item.strip()}
     OCR_LANGUAGE = os.getenv("OCR_LANGUAGE", "eng").strip() or "eng"
@@ -482,10 +664,10 @@ def main() -> None:
     BOT_USERNAME = str(identity.get("username", "")) if isinstance(identity, dict) else ""
     if not BOT_USERNAME:
         raise RuntimeError("Telegram getMe did not return the bot username")
-    if ALLOWED_CHAT and ALLOWED_USERS:
+    if ALLOWED_CHAT and ALLOWED_USERS and ALLOWED_THREAD_ID:
         LOG.info("FuelScribe started; Telegram chat and user allowlist values loaded")
     else:
-        LOG.warning("Setup mode: only /id will be answered until chat and sender allowlists are configured")
+        LOG.warning("Setup mode: only /id will be answered until chat, sender, and forum topic IDs are configured")
 
     # The next poll acknowledges the prior batch; SQLite update IDs deduplicate photo drafts after restarts.
     offset: int | None = None

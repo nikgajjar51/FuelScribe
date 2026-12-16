@@ -49,11 +49,12 @@ If a required value is missing or ambiguous, ask the sender to supply or correct
 
 ### Processing choice
 
-The starter uses local Tesseract OCR in the bot container, so it has no per-image API fee and receipt photos are not sent to a vision provider. OCR quality on receipts and dashboards varies, so extracted values must be checked. Hosted vision APIs can be considered later only if a genuinely free option is available and its privacy and usage limits are acceptable; otherwise keep processing local.
+The starter uses local Tesseract OCR in the bot container, so it has no per-image API fee and receipt photos are not sent to a vision provider. The OCR path corrects image orientation, enlarges small images, creates grayscale/high-contrast copies, and tries multiple Tesseract page layouts. OCR quality still varies by receipt, lighting, focus, and layout, so check every extracted value in the draft. Hosted vision APIs can be considered later only if a genuinely free option is available and its privacy and usage limits are acceptable; otherwise keep processing local.
 
 ## Security and reliability
 
 - Restrict incoming actions to the configured family group chat ID and an explicit allowlist of Telegram sender IDs.
+- Restrict the bot to one configured Telegram forum topic; replies and confirmation messages stay in that topic.
 - Keep the Telegram bot token and LubeLogger API key out of source control. Store secrets in a local environment file with restrictive permissions or Docker secrets.
 - Use a scoped LubeLogger Editor API key if the installed version supports it; the bot should not have delete/manager access.
 - The bot publishes no ports. It uses the host gateway to reach the already-published LubeLogger port; do not expose that LubeLogger port to the public internet.
@@ -67,23 +68,66 @@ Telegram bots have group privacy settings. The intended interaction is to tag th
 
 ## Setup
 
-1. Copy `.env.example` to `.env` on the machine where you deploy the bot. Set the Telegram token locally.
-2. Start the bot in setup mode, then send `/id` in the family group (or `/id@YourBotName`) to get the chat and your sender IDs. Put those IDs in `.env` and restart the bot. Do not add the populated `.env` to Git.
-3. In LubeLogger, create an API key with Editor permission scoped to the 2021 Honda Passport if available. Put it in `LUBELOGGER_API_KEY` locally.
-4. After allowlists are set, send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to get the vehicle list. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and restart.
-5. Send a receipt photo. If mileage is not legible on it, reply with `odo 82155` or send a dashboard photo captioned `odo`. Correct other values with `gallons=12.4 total=43.20 date=2026-12-11`. Choose full or partial tank to confirm.
+For a local Docker Compose deployment, copy `.env.example` to `.env` and fill in the values there. Do not add the populated `.env` to Git.
+
+For Portainer, deploy `compose.yaml` as a stack and add the variables from `.env.example` under the stack's **Environment variables**. The Compose file passes these values into the container and does not require an `.env` file. `TELEGRAM_BOT_TOKEN` is required to start; you can initially leave the chat/user allowlists and LubeLogger settings blank to retrieve IDs with `/id`.
+
+1. Set `TELEGRAM_BOT_TOKEN` and start the bot.
+2. In the dedicated Telegram forum topic, send `/id` (or `/id@YourBotName`) to get the chat, sender, and topic IDs. Set `TELEGRAM_ALLOWED_CHAT_ID`, `TELEGRAM_ALLOWED_USER_IDS`, and `TELEGRAM_ALLOWED_THREAD_ID` in the local `.env` or Portainer stack, then redeploy. Until the topic ID is configured, only `/id` is answered; afterward the bot ignores messages outside that topic.
+3. In LubeLogger, create an API key with Editor permission scoped to the 2021 Honda Passport if available. Set `LUBELOGGER_API_KEY` in the local `.env` or Portainer stack.
+4. Send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to check the vehicle list. Fuel and odometer drafts automatically use the only vehicle or show a vehicle picker when there are multiple; `LUBELOGGER_VEHICLE_ID` is only an optional fallback.
+5. Send a receipt photo. If mileage is not legible on it, reply with `Odometer: 82,155` or send a dashboard photo captioned `odo`. Correct other values using readable labels, such as `Fuel: 12.4 gallons` and `Total: $43.20`. Choose full or partial tank to confirm.
+
+## Telegram command and message guide
+
+Slash commands may be sent as `/command` or, in a group, `/command@YourBotName`.
+
+| Command / action | What it does |
+| --- | --- |
+| `/start` or `/help` | Shows how to submit receipt and odometer photos, correct values, and confirm a draft. |
+| `/id` | Shows the current chat ID, your Telegram user ID, and the current forum topic ID. Run it inside the one topic the bot should use. |
+| `/status` | Reports whether the LubeLogger URL, API key, and optional fallback vehicle ID are configured. It checks that values are present; it does not test that the API connection succeeds. |
+| `/vehicles` | Lists LubeLogger vehicles as `ID: year make model`. Requires LubeLogger URL and API key. The bot chooses the only car automatically or presents a picker for each draft when several cars exist. |
+| Confirmation buttons | A fuel draft can be saved with **Confirm · full tank** or **Confirm · partial** once required values are present. An odometer-only draft has **Confirm** and **Cancel** buttons. |
+
+### Submitting photos and correcting values
+
+- **Fuel receipt:** Send a clear receipt photo. In a group, tag the bot in the caption or reply to one of its messages so it receives the photo. The bot reads the receipt and replies with a draft to review.
+- **Mileage with a receipt:** Include it in the caption, for example `odo 82155`, or reply to the draft with that text. You can also add other corrections in the same reply.
+- **Odometer/dashboard photo:** Send the photo with the exact caption `odo`, `odometer`, `odo photo`, or `odometer photo`. The bot reads a likely mileage and asks you to confirm it. If it is attached to a pending receipt draft, the detected mileage is added to that draft for review.
+- **Manual corrections:** Reply to your latest pending fuel draft with readable `Label: value` lines. The old `key=value` format remains accepted. Recognized fields and aliases are:
+
+  - Fuel amount: `Fuel: 12.4 gallons` (also `Gallons: 12.4`)
+  - Total paid: `Total: $43.20` (also `Cost: $43.20` or `Amount: $43.20`)
+  - Odometer: `Odometer: 82,155` (also `Mileage: 82,155`; plain `odo 82155` also works)
+  - Date: `Date: Dec 16, 2026`, `Date: 12/16/2026`, or `Date: 2026-12-16`
+  - Station: `Station: Shell` (also `Merchant: Shell`)
+  - Tank fill: `Tank: Full` or `Tank: Partial` (plain `full tank` or `partial` also works)
+
+Example correction reply, using one field per line:
+
+```text
+Fuel: 12.4 gallons
+Total: $43.20
+Odometer: 82,155
+Date: Dec 16, 2026
+Station: Shell
+Tank: Full
+```
+
+The bot updates the draft preview; nothing is written to LubeLogger until you select a vehicle if needed and press a confirmation button. There is no `/cancel` command; cancel a draft with its **Cancel** button.
 
 Fuel logging requires an odometer value in LubeLogger's API. Fuel records are not created until mileage is supplied and the user confirms full/partial tank status. Dashboard-only photos can be confirmed as odometer records. Receipt photos are currently processed and deleted locally but are not attached to the LubeLogger record.
 
 ## Timeline / milestones
 
-The timeline is milestone-based rather than calendar-dated. Implementation is in progress; deployment has not been completed.
+The timeline is milestone-based rather than calendar-dated. The existing bot is running on the Pi; the improvements currently in this branch still need to be pushed and redeployed.
 
-1. **Completed: setup discovery** — LubeLogger 1.7.5, Docker-published port 8080, one vehicle (2021 Honda Passport).
+1. **Completed: setup discovery** — LubeLogger 1.7.5, Docker-published port 8080, initially one vehicle (2021 Honda Passport).
 2. **Completed in code: bot foundation** — Long polling, allowlists, local OCR, and temporary image deletion.
-3. **Completed in code: review/write flow** — Persistent expiring drafts; manual field correction; required mileage; full/partial confirmation; LubeLogger fuel and odometer API requests; one-time submission claiming to avoid double writes.
-4. **Next: configure locally** — Create the Telegram bot, fill in local `.env`, discover group/user IDs using `/id`, create a scoped Editor API key, and get the Passport ID using `/vehicles`.
-5. **Then: deploy and tune** — Build/run on the Pi, try representative receipt/dashboard images, refine OCR, and confirm the actual API responses.
+3. **Completed in code: review/write flow** — Persistent expiring drafts; readable manual field corrections; required mileage; vehicle picker for multi-car households; full/partial confirmation; LubeLogger fuel and odometer API requests; one-time submission claiming to avoid double writes.
+4. **Next: configure locally** — Create the Telegram bot, fill in local `.env` or Portainer stack settings, discover group/user/topic IDs using `/id`, and create a scoped Editor API key.
+5. **In progress: deploy and tune** — The Telegram draft and confirmation flow is running on the Pi. Rebuild with the OCR improvements, test representative receipts, set the forum topic lock, and verify multi-vehicle selection and API responses.
 6. **Optional follow-up** — Attach receipt images if a supported LubeLogger API flow is verified; improve OCR for repeated receipt formats.
 
 ## Existing options and references
@@ -96,6 +140,6 @@ The timeline is milestone-based rather than calendar-dated. Implementation is in
 
 ## Current status
 
-The bot code now supports Telegram long polling, group and sender allowlists, local Tesseract OCR, temporary photo cleanup, editable persistent drafts, manual mileage from text or dashboard photo, full/partial tank confirmation, and LubeLogger fuel/odometer API calls. A draft is claimed once before submission; uncertain requests are not retried automatically. It has not been run against your Pi or actual API key. The actual OCR quality and API response should be confirmed during local deployment.
+The bot code supports Telegram long polling, group/sender/topic allowlists, local Tesseract OCR with image preprocessing and multiple page-layout passes, temporary photo cleanup, editable persistent drafts, per-draft vehicle selection, manual mileage from text or dashboard photo, full/partial tank confirmation, and LubeLogger fuel/odometer API calls. The Telegram draft/confirmation flow is confirmed running on the Pi. OCR improvements, topic locking, multi-vehicle selection, and the latest API behavior need verification after this branch is deployed. A draft is claimed once before submission; uncertain requests are not retried automatically.
 
-No Telegram token, group/user IDs, LubeLogger API key, or vehicle ID has been configured. Copy `.env.example` to `.env` and fill values locally; never commit or paste the populated secrets file.
+The existing deployment settings are stored in Portainer. Add `TELEGRAM_ALLOWED_THREAD_ID` from `/id` in the desired topic when deploying this version. `LUBELOGGER_VEHICLE_ID` is optional. Keep tokens and API keys in Portainer or an untracked local `.env`; never commit or paste populated secrets.
