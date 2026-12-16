@@ -70,7 +70,7 @@ Telegram bots have group privacy settings. The intended interaction is to tag th
 1. Copy `.env.example` to `.env` on the machine where you deploy the bot. Set the Telegram token locally.
 2. Start the bot in setup mode, then send `/id` in the family group (or `/id@YourBotName`) to get the chat and your sender IDs. Put those IDs in `.env` and restart the bot. Do not add the populated `.env` to Git.
 3. In LubeLogger, create an API key with Editor permission scoped to the 2021 Honda Passport if available. Put it in `LUBELOGGER_API_KEY` locally.
-4. After allowlists are set, send `/vehicles` to the bot. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and restart.
+4. After allowlists are set, send `/status` to check whether the LubeLogger settings are present, then `/vehicles` to get the vehicle list. Set `LUBELOGGER_VEHICLE_ID` to the Passport's ID from the response and restart.
 5. Send a receipt photo. If mileage is not legible on it, reply with `odo 82155` or send a dashboard photo captioned `odo`. Correct other values with `gallons=12.4 total=43.20 date=2026-12-11`. Choose full or partial tank to confirm.
 
 Fuel logging requires an odometer value in LubeLogger's API. Fuel records are not created until mileage is supplied and the user confirms full/partial tank status. Dashboard-only photos can be confirmed as odometer records. Receipt photos are currently processed and deleted locally but are not attached to the LubeLogger record.

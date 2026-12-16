@@ -21,17 +21,20 @@ from records import LubeLoggerClient, parse_manual_values, parse_odometer_photo,
 
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(message)s")
+# Shared logger and Telegram endpoints; TOKEN is filled from the environment at startup.
 LOG = logging.getLogger("fuelscribe")
 API_ROOT = "https://api.telegram.org/bot{}"
 FILE_ROOT = "https://api.telegram.org/file/bot{}"
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 TOKEN = ""
+BOT_USERNAME = ""
 STORE: DraftStore
 ALLOWED_CHAT = ""
 ALLOWED_USERS: set[int] = set()
 OCR_LANGUAGE = "eng"
 
 
+# Read a required environment setting and report a clear error when absent.
 def required_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
@@ -39,6 +42,7 @@ def required_env(name: str) -> str:
     return value
 
 
+# Call Telegram's Bot API, returning its result while hiding token-bearing URLs.
 def api_request(method: str, payload: dict[str, Any] | None = None) -> Any:
     url = API_ROOT.format(TOKEN) + "/" + method
     body = None if payload is None else json.dumps(payload).encode("utf-8")
@@ -51,6 +55,15 @@ def api_request(method: str, payload: dict[str, Any] | None = None) -> Any:
     try:
         with urllib.request.urlopen(request, timeout=45) as response:
             parsed = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # Telegram's error description is useful for issues such as a competing poller or active webhook.
+        try:
+            error = json.loads(exc.read().decode("utf-8"))
+            description = error.get("description", "")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            description = ""
+        detail = f": {description}" if description else ""
+        raise RuntimeError(f"Telegram API {method} returned HTTP {exc.code}{detail}") from None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         # Telegram bot tokens are part of the request URL; never log the URL.
         raise RuntimeError(f"Telegram API request failed ({method})") from exc
@@ -59,6 +72,7 @@ def api_request(method: str, payload: dict[str, Any] | None = None) -> Any:
     return parsed.get("result")
 
 
+# Send a chat message, optionally as a reply with inline buttons.
 def send_message(chat_id: int, text: str, reply_to: int | None = None, keyboard: dict[str, Any] | None = None) -> None:
     payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
     if reply_to is not None:
@@ -69,19 +83,40 @@ def send_message(chat_id: int, text: str, reply_to: int | None = None, keyboard:
     api_request("sendMessage", payload)
 
 
-def authorized_message(message: dict[str, Any]) -> bool:
+# Return a short reason when a message fails the configured chat/user allowlists.
+def message_denial_reason(message: dict[str, Any]) -> str | None:
     chat = message.get("chat", {})
     sender = message.get("from", {})
-    return (
-        bool(ALLOWED_CHAT)
-        and bool(ALLOWED_USERS)
-        and str(chat.get("id", "")) == ALLOWED_CHAT
-        and isinstance(sender.get("id"), int)
-        and sender["id"] in ALLOWED_USERS
-        and not sender.get("is_bot", False)
-    )
+    if not ALLOWED_CHAT:
+        return "chat allowlist is empty"
+    if not ALLOWED_USERS:
+        return "sender allowlist is empty"
+    if str(chat.get("id", "")) != ALLOWED_CHAT:
+        return "message came from a different chat"
+    if sender.get("is_bot", False):
+        return "message came from another bot"
+    if not isinstance(sender.get("id"), int) or sender["id"] not in ALLOWED_USERS:
+        return "sender is not on the user allowlist"
+    return None
 
 
+# Apply the message allowlist result in a form convenient for control flow.
+def authorized_message(message: dict[str, Any]) -> bool:
+    return message_denial_reason(message) is None
+
+
+# Parse /commands and accept them only when addressed to this bot (if a target is given).
+def telegram_command(text: str) -> str | None:
+    match = re.match(r"^/([a-z0-9_]+)(?:@([a-z0-9_]+))?(?:\s|$)", text, re.IGNORECASE)
+    if not match:
+        return None
+    target = match.group(2)
+    if target and target.casefold() != BOT_USERNAME.casefold():
+        return None
+    return match.group(1).casefold()
+
+
+# Apply the same chat and user allowlists to button presses.
 def authorized_callback(query: dict[str, Any]) -> bool:
     message = query.get("message", {})
     sender = query.get("from", {})
@@ -93,13 +128,16 @@ def authorized_callback(query: dict[str, Any]) -> bool:
     )
 
 
+# Acknowledge a Telegram button press and keep its status text short.
 def answer_callback(query_id: str, text: str = "") -> None:
     api_request("answerCallbackQuery", {"callback_query_id": query_id, "text": text[:180]})
 
 
+# Download the largest Telegram photo to a temporary local file.
 def download_photo(photo_sizes: list[dict[str, Any]]) -> Path:
     if not photo_sizes:
         raise ValueError("No photo sizes were received")
+    # Telegram supplies several resolutions; use the largest and cap bytes read below.
     best = max(photo_sizes, key=lambda photo: photo.get("file_size", 0))
     metadata = api_request("getFile", {"file_id": best["file_id"]})
     remote_path = metadata.get("file_path")
@@ -124,6 +162,7 @@ def download_photo(photo_sizes: list[dict[str, Any]]) -> Path:
         handle.close()
 
 
+# Run local Tesseract OCR and return recognized text.
 def run_ocr(image_path: Path) -> str:
     result = subprocess.run(
         ["tesseract", str(image_path), "stdout", "-l", OCR_LANGUAGE],
@@ -137,10 +176,12 @@ def run_ocr(image_path: Path) -> str:
     return result.stdout.strip()
 
 
+# Recognize captions that explicitly mark an image as an odometer photo.
 def is_odometer_photo(caption: str) -> bool:
     return bool(re.match(r"^\s*(?:/|@\w+\s+)?(?:odo|odometer)(?:\s+photo)?\s*$", caption, re.IGNORECASE))
 
 
+# Format a fuel draft and expose confirmation buttons only when required data exists.
 def fuel_preview(values: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     date_value = values.get("date")
     date_source = values.get("date_source")
@@ -169,6 +210,7 @@ def fuel_preview(values: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     return "\n".join(rows), keyboard
 
 
+# Show a pending fuel draft; button payloads carry its ID for later validation.
 def show_fuel_draft(draft_id: str, chat_id: int, message_id: int | None = None) -> None:
     draft = STORE.get(draft_id)
     if not draft or draft["status"] != "pending":
@@ -181,6 +223,7 @@ def show_fuel_draft(draft_id: str, chat_id: int, message_id: int | None = None) 
     send_message(chat_id, text, message_id, keyboard)
 
 
+# Parse receipt OCR and save the resulting fuel draft for user review.
 def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int) -> None:
     chat_id = message["chat"]["id"]
     sender_id = message["from"]["id"]
@@ -190,6 +233,7 @@ def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int) ->
     show_fuel_draft(draft_id, chat_id, message.get("message_id"))
 
 
+# Parse a dashboard photo, filling a pending fuel draft or creating mileage draft.
 def create_odometer_draft(message: dict[str, Any], ocr_text: str, update_id: int) -> None:
     chat_id = message["chat"]["id"]
     sender_id = message["from"]["id"]
@@ -218,6 +262,7 @@ def create_odometer_draft(message: dict[str, Any], ocr_text: str, update_id: int
     send_message(chat_id, f"Possible dashboard reading: {candidates[0]} miles. Confirm to add an odometer record.", message.get("message_id"), keyboard)
 
 
+# Apply recognized manual corrections to the sender's latest pending fuel draft.
 def merge_text_into_draft(message: dict[str, Any], text: str) -> bool:
     sender_id = message.get("from", {}).get("id")
     draft = STORE.latest(sender_id, "fuel") if isinstance(sender_id, int) else None
@@ -233,12 +278,14 @@ def merge_text_into_draft(message: dict[str, Any], text: str) -> bool:
     return True
 
 
+# Build a LubeLogger client from its required URL and API key settings.
 def lube_api() -> LubeLoggerClient:
     base_url = required_env("LUBELOGGER_BASE_URL")
     api_key = required_env("LUBELOGGER_API_KEY")
     return LubeLoggerClient(base_url, api_key)
 
 
+# Return the configured client and validate its selected vehicle ID.
 def lube_client() -> tuple[LubeLoggerClient, int]:
     client = lube_api()
     vehicle_id = int(required_env("LUBELOGGER_VEHICLE_ID"))
@@ -247,6 +294,7 @@ def lube_client() -> tuple[LubeLoggerClient, int]:
     return client, vehicle_id
 
 
+# Create a readable vehicle name using whichever API fields are available.
 def vehicle_label(vehicle: dict[str, Any]) -> str:
     identifier = vehicle.get("id", vehicle.get("vehicleId", "?"))
     year = vehicle.get("year", "")
@@ -258,6 +306,7 @@ def vehicle_label(vehicle: dict[str, Any]) -> str:
     return f"{identifier}: {name}"
 
 
+# Validate a confirmation action and safely write or cancel its stored draft.
 def process_callback(query: dict[str, Any]) -> None:
     query_id = query.get("id", "")
     if not authorized_callback(query):
@@ -270,6 +319,7 @@ def process_callback(query: dict[str, Any]) -> None:
     if not isinstance(chat_id, int) or not isinstance(sender_id, int):
         answer_callback(query_id, "Invalid confirmation")
         return
+    # Callback data is action:draft-id, allowing one handler for all draft buttons.
     parts = data.split(":")
     if len(parts) != 2 or parts[0] not in {"full", "partial", "odo", "cancel"}:
         answer_callback(query_id, "Invalid confirmation")
@@ -329,37 +379,59 @@ def process_callback(query: dict[str, Any]) -> None:
         send_message(chat_id, "I couldn't confirm whether LubeLogger saved this record. Check the log before retrying to avoid a duplicate.")
 
 
+# Route an incoming Telegram message to commands, corrections, or photo intake.
 def handle_message(message: dict[str, Any], update_id: int) -> None:
     chat_id = message.get("chat", {}).get("id")
     message_id = message.get("message_id")
     if not isinstance(chat_id, int):
         return
     text = (message.get("text") or "").strip()
-    if text.startswith("/id"):
+    command = telegram_command(text)
+    # /id intentionally bypasses the allowlist so setup can discover the intended chat/user IDs.
+    if command == "id":
         sender_id = message.get("from", {}).get("id", "unknown")
-        send_message(chat_id, f"Setup IDs — chat ID: {chat_id}; your user ID: {sender_id}. Add these to your local .env.", message_id)
+        send_message(chat_id, f"Setup IDs — chat ID: {chat_id}; your user ID: {sender_id}. Put the chat ID in TELEGRAM_ALLOWED_CHAT_ID and your user ID in TELEGRAM_ALLOWED_USER_IDS.", message_id)
         return
-    if not authorized_message(message):
+    denial = message_denial_reason(message)
+    if denial:
+        LOG.info("Ignoring Telegram message: %s", denial)
+        # Give a useful response only inside the configured group; other chats stay silent.
+        if str(message.get("chat", {}).get("id", "")) == ALLOWED_CHAT and denial == "sender is not on the user allowlist":
+            send_message(chat_id, "Your Telegram user ID isn't allowed yet. Ask the bot owner to add it to TELEGRAM_ALLOWED_USER_IDS.", message_id)
         return
-    if text.startswith("/start") or text.startswith("/help"):
+    if command in {"start", "help"}:
         send_message(
             chat_id,
             "Send a gas-receipt photo (in a group, tag this bot in the caption or reply to one of its messages). "
             "Include mileage as odo 82155 in the caption or a reply. Caption a dashboard photo with odo. "
             "For corrections, reply with gallons=12.4 total=43.20 odo=82155 date=2026-12-11. "
-            "I preview records and only save when you confirm.",
+            "I preview records and only save when you confirm. Use /status to check settings and /vehicles to list cars.",
             message_id,
         )
         return
-    if text.startswith("/vehicles"):
+    if command == "status":
+        base_configured = bool(os.getenv("LUBELOGGER_BASE_URL", "").strip())
+        key_configured = bool(os.getenv("LUBELOGGER_API_KEY", "").strip())
+        vehicle_configured = bool(os.getenv("LUBELOGGER_VEHICLE_ID", "").strip())
+        send_message(
+            chat_id,
+            "FuelScribe status: access allowed. "
+            f"LubeLogger URL: {'set' if base_configured else 'missing'}; "
+            f"API key: {'set' if key_configured else 'missing'}; "
+            f"vehicle ID: {'set' if vehicle_configured else 'missing'}.",
+            message_id,
+        )
+        return
+    if command == "vehicles":
         try:
             vehicles = lube_api().vehicles()
             summary = "\n".join(vehicle_label(vehicle) for vehicle in vehicles)
             send_message(chat_id, "LubeLogger vehicles:\n" + (summary or "No vehicles returned."), message_id)
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as exc:
+            LOG.warning("LubeLogger vehicle lookup failed: %s", exc)
             send_message(chat_id, "I couldn't read LubeLogger vehicles. Check its base URL and API key in the local .env file.", message_id)
         return
-    if text.startswith("/"):
+    if command is not None or text.startswith("/"):
         send_message(chat_id, "Use `/help` for supported receipt and mileage formats.", message_id)
         return
     if text and merge_text_into_draft(message, text):
@@ -370,6 +442,7 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
         if text:
             send_message(chat_id, "Send a receipt photo, or reply to a pending draft with corrections. Use `/help` for examples.", message_id)
         return
+    # Always clean up the temporary image, including when OCR or parsing fails.
     image_path: Path | None = None
     try:
         image_path = download_photo(photos)
@@ -390,8 +463,9 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
                 LOG.warning("Temporary photo cleanup failed")
 
 
+# Load configuration, verify dependencies, and continuously poll Telegram updates.
 def main() -> None:
-    global TOKEN, STORE, ALLOWED_CHAT, ALLOWED_USERS, OCR_LANGUAGE
+    global TOKEN, BOT_USERNAME, STORE, ALLOWED_CHAT, ALLOWED_USERS, OCR_LANGUAGE
     TOKEN = required_env("TELEGRAM_BOT_TOKEN")
     ALLOWED_CHAT = os.getenv("TELEGRAM_ALLOWED_CHAT_ID", "").strip()
     raw_users = os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip()
@@ -404,12 +478,16 @@ def main() -> None:
     STORE = DraftStore(os.getenv("DRAFT_DB_PATH", "/data/fuelscribe.sqlite3"))
 
     subprocess.run(["tesseract", "--version"], check=True, capture_output=True, timeout=10)
-    api_request("getMe")
+    identity = api_request("getMe")
+    BOT_USERNAME = str(identity.get("username", "")) if isinstance(identity, dict) else ""
+    if not BOT_USERNAME:
+        raise RuntimeError("Telegram getMe did not return the bot username")
     if ALLOWED_CHAT and ALLOWED_USERS:
-        LOG.info("FuelScribe started; authorized group configured")
+        LOG.info("FuelScribe started; Telegram chat and user allowlist values loaded")
     else:
         LOG.warning("Setup mode: only /id will be answered until chat and sender allowlists are configured")
 
+    # The next poll acknowledges the prior batch; SQLite update IDs deduplicate photo drafts after restarts.
     offset: int | None = None
     while True:
         payload: dict[str, Any] = {"timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]}
@@ -422,8 +500,8 @@ def main() -> None:
                     handle_message(update["message"], int(update["update_id"]))
                 elif isinstance(update.get("callback_query"), dict):
                     process_callback(update["callback_query"])
-        except (RuntimeError, urllib.error.URLError, TimeoutError):
-            LOG.warning("Telegram polling failed; retrying shortly")
+        except (RuntimeError, urllib.error.URLError, TimeoutError) as exc:
+            LOG.warning("Telegram polling or reply failed: %s; retrying shortly", exc)
             time.sleep(5)
 
 
