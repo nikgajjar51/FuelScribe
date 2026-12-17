@@ -91,6 +91,7 @@ Slash commands may be sent as `/command` or, in a group, `/command@YourBotName`.
 | `/id` | Shows the current chat ID, your Telegram user ID, and the current forum topic ID. Run it inside the one topic the bot should use. |
 | `/status` | Reports whether the LubeLogger URL, API key, and optional fallback vehicle ID are configured. It checks that values are present; it does not test that the API connection succeeds. |
 | `/vehicles` | Lists LubeLogger vehicles as `ID: year make model`. Requires LubeLogger URL and API key. The bot chooses the only car automatically or presents a picker for each draft when several cars exist. |
+| `/history` | Shows the selected car's lifetime fuel totals, average price per gallon, available MPG average, and latest eight fill-ups. With several cars, choose one from the buttons. |
 | Confirmation buttons | A fuel draft can be saved with **Confirm · full tank** or **Confirm · partial** once required values are present. An odometer-only draft has **Confirm** and **Cancel** buttons. |
 
 ### Submitting photos and correcting values
@@ -131,7 +132,8 @@ The timeline is milestone-based rather than calendar-dated. The existing bot is 
 3. **Completed in code: review/write flow** — Persistent expiring drafts; readable manual field corrections; required mileage; vehicle picker for multi-car households; full/partial confirmation; LubeLogger fuel and odometer API requests; one-time submission claiming to avoid double writes.
 4. **Next: configure locally** — Create the Telegram bot, fill in local `.env` or Portainer stack settings, discover group/user/topic IDs using `/id`, and create a scoped Editor API key.
 5. **In progress: deploy and tune** — The Telegram draft and confirmation flow is running on the Pi. Deploy the OCR and receipt-attachment changes, then verify representative receipts, topic locking, multi-vehicle selection, and the LubeLogger API responses.
-6. **Follow-up** — Improve OCR for repeated receipt formats based on receipts that users report as problematic.
+6. **Completed in code: fuel history** — `/history` reads a car's LubeLogger fuel records and presents a lifetime summary with the eight latest fill-ups.
+7. **Follow-up** — Improve OCR for repeated receipt formats based on receipts that users report as problematic.
 
 ## Existing options and references
 
@@ -146,3 +148,5 @@ The timeline is milestone-based rather than calendar-dated. The existing bot is 
 The bot code supports Telegram long polling, group/sender/topic allowlists, local Tesseract OCR with image preprocessing and multiple page-layout passes, editable persistent drafts, per-draft vehicle selection, manual mileage from text or dashboard photo, full/partial tank confirmation, receipt attachment upload, and LubeLogger fuel/odometer API calls. The Telegram draft/confirmation flow is confirmed running on the Pi. The OCR and attachment changes in this branch need deployment and verification against the live LubeLogger instance. A draft is claimed once before submission; uncertain record requests are not retried automatically.
 
 The existing deployment settings are stored in Portainer. Add `TELEGRAM_ALLOWED_THREAD_ID` from `/id` in the desired topic when deploying this version. `LUBELOGGER_VEHICLE_ID` is optional. Keep tokens and API keys in Portainer or an untracked local `.env`; never commit or paste populated secrets.
+
+For the feature plan and a hands-on guide to extending Python inputs, responses, commands, and callbacks, see [`docs/fuel-history-and-python-guide.md`](docs/fuel-history-and-python-guide.md).

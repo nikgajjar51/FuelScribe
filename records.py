@@ -271,6 +271,16 @@ class LubeLoggerClient:
             raise RuntimeError("LubeLogger returned an unexpected vehicle list")
         return [vehicle for vehicle in result if isinstance(vehicle, dict)]
 
+    def fuel_records(self, vehicle_id: int) -> list[dict[str, Any]]:
+        """Return the fuel log for one vehicle (LubeLogger's GET records endpoint)."""
+        query = urllib.parse.urlencode({"vehicleId": vehicle_id})
+        result = self.request("GET", f"/api/vehicle/gasrecords?{query}")
+        if isinstance(result, dict):
+            result = result.get("data", result.get("records", result.get("gasRecords")))
+        if not isinstance(result, list):
+            raise RuntimeError("LubeLogger returned an unexpected fuel history")
+        return [record for record in result if isinstance(record, dict)]
+
     def allowed_attachment_extensions(self) -> set[str]:
         """Read LubeLogger's configured extension allowlist before uploading a receipt."""
         result = self.request("GET", "/api/info")

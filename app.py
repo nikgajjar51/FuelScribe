@@ -551,6 +551,87 @@ def vehicle_label(vehicle: dict[str, Any]) -> str:
     return f"{identifier}: {vehicle_name(vehicle)}"
 
 
+def history_keyboard(options: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = [[{"text": str(option["label"])[:48], "callback_data": f"history-{int(option['id'])}"}] for option in options]
+    return {"inline_keyboard": rows}
+
+
+def _record_value(record: dict[str, Any], *names: str) -> Any:
+    for name in names:
+        if record.get(name) is not None:
+            return record[name]
+    return None
+
+
+def fuel_history_text(vehicle: dict[str, Any], records: list[dict[str, Any]]) -> str:
+    """Create a plain-language lifetime summary and a compact recent log."""
+    def number(record: dict[str, Any], *names: str) -> float | None:
+        raw = _record_value(record, *names)
+        try:
+            return float(str(raw).replace(",", "")) if raw not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+
+    ordered = sorted(records, key=lambda item: str(_record_value(item, "date", "Date") or ""), reverse=True)
+    gallons = [value for row in records if (value := number(row, "fuelConsumed", "FuelConsumed")) is not None and value > 0]
+    costs = [value for row in records if (value := number(row, "cost", "Cost")) is not None and value >= 0]
+    economy = [value for row in records if (value := number(row, "fuelEconomy", "FuelEconomy")) is not None and value > 0]
+    priced_volume = [
+        (volume, cost)
+        for row in records
+        if (volume := number(row, "fuelConsumed", "FuelConsumed")) is not None and volume > 0
+        if (cost := number(row, "cost", "Cost")) is not None and cost >= 0
+    ]
+    total_gallons = sum(gallons)
+    total_cost = sum(costs)
+    lines = [f"⛽ Fuel history — {vehicle_name(vehicle)}", "Lifetime at a glance:", f"• {len(records)} fill-ups recorded"]
+    if gallons:
+        lines.append(f"• {total_gallons:,.1f} gallons recorded")
+    if costs:
+        lines.append(f"• ${total_cost:,.2f} spent on recorded fill-ups")
+    paired_gallons = sum(volume for volume, _ in priced_volume)
+    if paired_gallons > 0:
+        lines.append(f"• ${sum(cost for _, cost in priced_volume) / paired_gallons:.2f} average per gallon")
+    if economy:
+        lines.append(f"• {sum(economy) / len(economy):.1f} MPG average ({len(economy)} records with MPG)")
+    else:
+        lines.append("• MPG average is not available in the saved fuel records yet")
+    lines.extend(["", "Recent fill-ups:"])
+    if not ordered:
+        lines.append("No fuel-ups have been recorded for this car yet.")
+    else:
+        for row in ordered[:8]:
+            date = str(_record_value(row, "date", "Date") or "Date not listed")[:10]
+            odo = number(row, "odometer", "Odometer")
+            amount = number(row, "fuelConsumed", "FuelConsumed")
+            cost = number(row, "cost", "Cost")
+            details = [date]
+            if odo is not None:
+                details.append(f"{odo:,.0f} mi")
+            if amount is not None:
+                details.append(f"{amount:.2f} gal")
+            if cost is not None:
+                details.append(f"${cost:.2f}")
+            note = _record_value(row, "notes", "Notes", "description", "Description")
+            if note:
+                details.append(str(note)[:35])
+            lines.append("• " + " · ".join(details))
+        if len(ordered) > 8:
+            lines.append(f"Showing the latest 8 of {len(ordered)} fill-ups.")
+    lines.extend(["", "Stats use the fuel records currently saved in LubeLogger."])
+    return "\n".join(lines)
+
+
+def show_fuel_history(chat_id: int, vehicle_id: int) -> None:
+    client = lube_api()
+    vehicles = client.vehicles()
+    vehicle = next((item for item in vehicles if int(item.get("id", item.get("vehicleId", 0)) or 0) == vehicle_id), None)
+    if vehicle is None:
+        send_message(chat_id, "I couldn't find that car in LubeLogger. Try /history again.")
+        return
+    send_message(chat_id, fuel_history_text(vehicle, client.fuel_records(vehicle_id)))
+
+
 # Validate a confirmation action and safely write or cancel its stored draft.
 def process_callback(query: dict[str, Any]) -> None:
     global ACTIVE_THREAD_ID
@@ -567,6 +648,15 @@ def process_callback(query: dict[str, Any]) -> None:
         return
     thread_value = message.get("message_thread_id")
     ACTIVE_THREAD_ID = thread_value if isinstance(thread_value, int) else None
+    history_match = re.fullmatch(r"history-(\d+)", str(query.get("data", "")))
+    if history_match:
+        answer_callback(query_id, "Loading fuel history…")
+        try:
+            show_fuel_history(chat_id, int(history_match.group(1)))
+        except (RuntimeError, ValueError, TypeError) as exc:
+            LOG.warning("LubeLogger fuel history lookup failed: %s", exc)
+            send_message(chat_id, "I couldn't load this car's fuel history. Please try again in a little while.")
+        return
     # Callback data is action:draft-id; vehicle picker actions include an ID in the action.
     parts = data.split(":")
     if len(parts) != 2:
@@ -719,7 +809,7 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
             "Include mileage as odo 82155 in the caption or a reply. Caption a dashboard photo with odo. "
             "The draft shows receipt text behind detected values. To edit, reply with lines such as Fuel: 12.4 gallons, Total: $45.39, "
             "Odometer: 82,155, Date: Dec 16, 2026, Station: Shell. Choose the vehicle and tank status, then confirm to save. "
-            "Use /status to check settings and /vehicles to list cars.",
+            "Use /history to see a car's fuel history and lifetime stats, /status to check settings, or /vehicles to list cars.",
             message_id,
         )
         return
@@ -745,6 +835,29 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
         except (RuntimeError, ValueError) as exc:
             LOG.warning("LubeLogger vehicle lookup failed: %s", exc)
             send_message(chat_id, "I couldn't read LubeLogger vehicles. Check its base URL and API key in the stack settings.", message_id)
+        return
+    if command == "history":
+        try:
+            client = lube_api()
+            vehicles = client.vehicles()
+            options = []
+            for vehicle in vehicles:
+                raw_id = vehicle.get("id", vehicle.get("vehicleId"))
+                try:
+                    vehicle_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if vehicle_id > 0:
+                    options.append({"id": vehicle_id, "label": vehicle_name(vehicle)})
+            if not options:
+                send_message(chat_id, "I couldn't find any cars in LubeLogger. Use /status to check the connection.", message_id)
+            elif len(options) == 1:
+                send_message(chat_id, fuel_history_text(options[0], client.fuel_records(options[0]["id"])), message_id)
+            else:
+                send_message(chat_id, "Which car's fuel history would you like to see?", message_id, history_keyboard(options))
+        except (RuntimeError, ValueError, TypeError) as exc:
+            LOG.warning("LubeLogger fuel history lookup failed: %s", exc)
+            send_message(chat_id, "I couldn't load fuel history. Please check the LubeLogger connection and try again.", message_id)
         return
     if command is not None or text.startswith("/"):
         send_message(chat_id, "Use `/help` for supported receipt and mileage formats.", message_id)
