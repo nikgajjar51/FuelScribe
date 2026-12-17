@@ -9,6 +9,7 @@ RUN apt-get update \
     && groupadd --system fuelscribe \
     && useradd --system --gid fuelscribe --home-dir /app fuelscribe
 
+# Pillow creates rotated, enlarged, and contrast-adjusted variants before OCR.
 RUN pip install --no-cache-dir Pillow
 
 WORKDIR /app

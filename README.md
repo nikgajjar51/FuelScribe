@@ -49,7 +49,9 @@ If a required value is missing or ambiguous, ask the sender to supply or correct
 
 ### Processing choice
 
-The starter uses local Tesseract OCR in the bot container, so it has no per-image API fee and receipt photos are not sent to a vision provider. The OCR path corrects image orientation, enlarges small images, creates grayscale/high-contrast copies, and tries multiple Tesseract page layouts. OCR quality still varies by receipt, lighting, focus, and layout, so check every extracted value in the draft. Hosted vision APIs can be considered later only if a genuinely free option is available and its privacy and usage limits are acceptable; otherwise keep processing local.
+The starter uses local Tesseract OCR in the bot container, so it has no per-image API fee and receipt photos are not sent to a vision provider. The OCR path corrects image orientation, enlarges small images, creates grayscale/high-contrast copies, and tries multiple Tesseract page layouts. The review draft shows the OCR text line used for each extracted field; ambiguous amounts or dates are left for the sender to correct, and an unreadable date is never silently replaced with today's date. OCR quality still varies by receipt, lighting, focus, and layout, so check every extracted value in the draft. Hosted vision APIs can be considered later only if a genuinely free option is available and its privacy and usage limits are acceptable; otherwise keep processing local.
+
+See [`docs/ocr-workflow.md`](docs/ocr-workflow.md) for the full OCR, evidence, correction, and receipt-attachment workflow.
 
 ## Security and reliability
 
@@ -58,6 +60,7 @@ The starter uses local Tesseract OCR in the bot container, so it has no per-imag
 - Keep the Telegram bot token and LubeLogger API key out of source control. Store secrets in a local environment file with restrictive permissions or Docker secrets.
 - Use a scoped LubeLogger Editor API key if the installed version supports it; the bot should not have delete/manager access.
 - The bot publishes no ports. It uses the host gateway to reach the already-published LubeLogger port; do not expose that LubeLogger port to the public internet.
+- Receipt images are stored in the bot's persistent `/data` volume while a fuel draft is pending or its submission result is uncertain. They are removed after cancellation or a verified save; include this volume in backups and protect it like the SQLite draft database.
 - Bind confirmation buttons to the originating draft, group, and authorized user; expire pending drafts after a short configurable period.
 - Persist Telegram update IDs and claim each confirmation once, so replayed Telegram updates and repeated button taps do not create a second write.
 - Provide clear responses for invalid images, low-confidence extraction, expired confirmations, API errors, and successful writes.
@@ -127,8 +130,8 @@ The timeline is milestone-based rather than calendar-dated. The existing bot is 
 2. **Completed in code: bot foundation** — Long polling, allowlists, local OCR, and temporary image deletion.
 3. **Completed in code: review/write flow** — Persistent expiring drafts; readable manual field corrections; required mileage; vehicle picker for multi-car households; full/partial confirmation; LubeLogger fuel and odometer API requests; one-time submission claiming to avoid double writes.
 4. **Next: configure locally** — Create the Telegram bot, fill in local `.env` or Portainer stack settings, discover group/user/topic IDs using `/id`, and create a scoped Editor API key.
-5. **In progress: deploy and tune** — The Telegram draft and confirmation flow is running on the Pi. Rebuild with the OCR improvements, test representative receipts, set the forum topic lock, and verify multi-vehicle selection and API responses.
-6. **Optional follow-up** — Attach receipt images if a supported LubeLogger API flow is verified; improve OCR for repeated receipt formats.
+5. **In progress: deploy and tune** — The Telegram draft and confirmation flow is running on the Pi. Deploy the OCR and receipt-attachment changes, then verify representative receipts, topic locking, multi-vehicle selection, and the LubeLogger API responses.
+6. **Follow-up** — Improve OCR for repeated receipt formats based on receipts that users report as problematic.
 
 ## Existing options and references
 
@@ -140,6 +143,6 @@ The timeline is milestone-based rather than calendar-dated. The existing bot is 
 
 ## Current status
 
-The bot code supports Telegram long polling, group/sender/topic allowlists, local Tesseract OCR with image preprocessing and multiple page-layout passes, temporary photo cleanup, editable persistent drafts, per-draft vehicle selection, manual mileage from text or dashboard photo, full/partial tank confirmation, and LubeLogger fuel/odometer API calls. The Telegram draft/confirmation flow is confirmed running on the Pi. OCR improvements, topic locking, multi-vehicle selection, and the latest API behavior need verification after this branch is deployed. A draft is claimed once before submission; uncertain requests are not retried automatically.
+The bot code supports Telegram long polling, group/sender/topic allowlists, local Tesseract OCR with image preprocessing and multiple page-layout passes, editable persistent drafts, per-draft vehicle selection, manual mileage from text or dashboard photo, full/partial tank confirmation, receipt attachment upload, and LubeLogger fuel/odometer API calls. The Telegram draft/confirmation flow is confirmed running on the Pi. The OCR and attachment changes in this branch need deployment and verification against the live LubeLogger instance. A draft is claimed once before submission; uncertain record requests are not retried automatically.
 
 The existing deployment settings are stored in Portainer. Add `TELEGRAM_ALLOWED_THREAD_ID` from `/id` in the desired topic when deploying this version. `LUBELOGGER_VEHICLE_ID` is optional. Keep tokens and API keys in Portainer or an untracked local `.env`; never commit or paste populated secrets.

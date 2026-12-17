@@ -85,6 +85,22 @@ class DraftStore:
                 (draft_id, sender_id, chat_id))
             return result.rowcount == 1
 
+    def receipt_paths(self) -> set[str]:
+        """Return receipt paths still needed by live or uncertain fuel drafts."""
+        now = int(time.time())
+        with self.connect() as db:
+            db.execute("UPDATE drafts SET status='expired' WHERE status='pending' AND expires_at < ?", (now,))
+            rows = db.execute("SELECT payload FROM drafts WHERE status IN ('pending', 'submitting', 'uncertain')").fetchall()
+        paths: set[str] = set()
+        for row in rows:
+            try:
+                path = json.loads(row["payload"]).get("receipt_attachment_path")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            if isinstance(path, str):
+                paths.add(path)
+        return paths
+
     @staticmethod
     def _decode(row: sqlite3.Row) -> dict[str, Any]:
         draft = dict(row)

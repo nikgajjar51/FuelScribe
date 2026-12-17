@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -171,36 +172,92 @@ def download_photo(photo_sizes: list[dict[str, Any]]) -> Path:
         handle.close()
 
 
-# Prepare grayscale and high-contrast image variants for local receipt OCR.
+# Keep a normalized receipt image on the persistent data volume until its fuel
+# draft is resolved. LubeLogger 1.7.5's default attachment allowlist includes JPEG.
+def preserve_receipt_for_draft(image_path: Path, draft_id: str) -> Path:
+    directory = Path(STORE.path).parent / "pending-receipts"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    destination = directory / f"{draft_id}.jpg"
+    with Image.open(image_path) as source:
+        receipt = ImageOps.exif_transpose(source).convert("RGB")
+        receipt.save(destination, format="JPEG", quality=92, optimize=True)
+    try:
+        destination.chmod(0o600)
+    except OSError:
+        LOG.debug("Could not restrict receipt file permissions on this filesystem")
+    return destination
+
+
+# Remove local receipt copies no longer referenced by active or uncertain drafts.
+def cleanup_receipt_files() -> None:
+    directory = Path(STORE.path).parent / "pending-receipts"
+    if not directory.exists():
+        return
+    retained = STORE.receipt_paths()
+    root = directory.resolve()
+    for candidate in directory.glob("*.jpg"):
+        try:
+            resolved = candidate.resolve()
+            if resolved.parent == root and str(resolved) not in retained:
+                resolved.unlink(missing_ok=True)
+        except OSError:
+            LOG.warning("Pending receipt cleanup failed")
+
+
+# Prepare complementary image variants because thermal receipts often have faint,
+# uneven print; a thresholded copy can clarify it, while grayscale preserves detail.
 def prepare_ocr_variants(image_path: Path) -> list[Path]:
     with Image.open(image_path) as source:
+        # Phone photos can store rotation in EXIF metadata instead of pixel order.
         image = ImageOps.exif_transpose(source).convert("RGB")
     image = ImageOps.grayscale(image)
     width, height = image.size
+    # Enlarge small photos, but cap the resulting pixel count because tall receipts
+    # can consume substantial memory even when their width is modest.
     scale = min(3.0, max(1.0, 1800 / max(width, 1)))
+    max_pixels = 12_000_000
+    if width * height * scale * scale > max_pixels:
+        scale = min(scale, math.sqrt(max_pixels / (width * height)))
     if scale > 1:
         image = image.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
+    # Stretch faint thermal-print contrast and remove isolated speckles before OCR.
     image = ImageOps.autocontrast(image, cutoff=1).filter(ImageFilter.MedianFilter(size=3))
+    # Keep a grayscale pass as well; hard thresholding can erase faint characters.
     threshold = image.point(lambda pixel: 255 if pixel >= 165 else 0)
 
     variants: list[Path] = []
-    for variant in (image, threshold):
-        handle = tempfile.NamedTemporaryFile(prefix="fuelscribe-ocr-", suffix=".png", delete=False)
-        handle.close()
-        variant.save(handle.name, format="PNG")
-        variants.append(Path(handle.name))
+    try:
+        for variant in (image, threshold):
+            handle = tempfile.NamedTemporaryFile(prefix="fuelscribe-ocr-", suffix=".png", delete=False)
+            handle.close()
+            variant_path = Path(handle.name)
+            variants.append(variant_path)
+            variant.save(variant_path, format="PNG")
+    except Exception:
+        # Clean up earlier variants if creating a later image fails.
+        for variant_path in variants:
+            try:
+                variant_path.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Temporary OCR image cleanup failed")
+        raise
     return variants
 
 
-# Run multiple Tesseract layouts and prefer the pass that finds receipt fields.
+# Run multiple Tesseract layouts against both image variants. Prefer output that
+# includes receipt-specific markers; text length is only a tie-breaker, not proof.
 def run_ocr(image_path: Path) -> str:
     variants = prepare_ocr_variants(image_path)
     candidates: list[str] = []
     try:
         for variant in variants:
+            # PSM 6 treats the receipt as a text block; PSM 11 handles sparse layouts.
             for page_mode in ("6", "11"):
                 result = subprocess.run(
-                    ["tesseract", str(variant), "stdout", "-l", OCR_LANGUAGE, "--psm", page_mode, "-c", "preserve_interword_spaces=1"],
+                    [
+                        "tesseract", str(variant), "stdout", "-l", OCR_LANGUAGE,
+                        "--psm", page_mode, "-c", "preserve_interword_spaces=1",
+                    ],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -220,6 +277,8 @@ def run_ocr(image_path: Path) -> str:
 
     def score(text: str) -> tuple[int, int]:
         lowered = text.lower()
+        # These markers correlate with the fields the receipt parser can extract.
+        # They rank OCR passes only; the user still reviews every value and source.
         field_hits = sum((
             bool(re.search(r"\b(?:gal|gallons?)\b", lowered)),
             bool(re.search(r"\btotal\b", lowered)),
@@ -245,19 +304,44 @@ def vehicle_selection_rows(options: list[dict[str, Any]]) -> list[list[dict[str,
     return [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
 
 
+# Show the OCR line supporting a value, masking long digit runs before echoing it to the group.
+def append_field_source(rows: list[str], values: dict[str, Any], key: str) -> None:
+    source = values.get("evidence", {}).get(key)
+    if source:
+        if source in {"Telegram caption", "Manual correction"}:
+            rows.append(f"  Source: {source.lower()}")
+            return
+        safe_source = re.sub(r"(?<!\d)(?:\d[ -]?){12,19}(?!\d)", "••••", str(source))[:120]
+        rows.append(f'  Receipt text: “{safe_source}”')
+
+
 # Format a fuel draft and gate confirmation on its fields and chosen vehicle.
 def fuel_preview(values: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
     date_value = values.get("date")
-    date_source = values.get("date_source")
     vehicle_name = values.get("vehicle_label")
-    rows = ["Fuel-up — review and edit by replying with labeled lines:"]
+    evidence = values.get("evidence", {})
+    rows = ["Fuel-up draft — check each value and its receipt text:"]
     rows.append(f"Vehicle: {vehicle_name or 'choose below'}")
-    rows.append(f"Date: {date_value or 'not read'}" + (" (using today; not read from receipt)" if date_source == "today" else ""))
-    rows.append(f"Station: {values.get('station') or 'not read'}")
-    rows.append(f"Fuel: {values.get('gallons') or 'not read'} gallons")
-    rows.append(f"Total paid: ${values.get('total') or 'not read'}")
-    rows.append(f"Odometer: {values.get('odometer') or 'not read'} mi")
+    rows.append(f"Date: {date_value or 'NEEDS INPUT'}")
+    append_field_source(rows, values, "date")
+    station_is_ocr_candidate = (
+        values.get("station")
+        and evidence.get("station") not in {"Telegram caption", "Manual correction"}
+    )
+    station_label = "Possible station (verify)" if station_is_ocr_candidate else "Station"
+    rows.append(f"{station_label}: {values.get('station') or 'not read'}")
+    append_field_source(rows, values, "station")
+    rows.append(f"Fuel: {values.get('gallons') or 'NEEDS INPUT'} gallons")
+    append_field_source(rows, values, "gallons")
+    rows.append(f"Total: {('$' + values['total']) if values.get('total') else 'NEEDS INPUT'}")
+    append_field_source(rows, values, "total")
+    rows.append(f"Odometer: {values.get('odometer') or 'NEEDS INPUT'} mi")
+    append_field_source(rows, values, "odometer")
     rows.append(f"Tank: {values.get('tank') or 'choose below'}")
+    append_field_source(rows, values, "tank")
+    for key, note in values.get("ocr_notes", {}).items():
+        rows.append(f"Check {key}: {note}. Please enter the correct value below.")
+    # Do not offer a save action while required data or the vehicle is unresolved.
     needed = [key for key in ("gallons", "total", "odometer", "date") if not values.get(key)]
     options = values.get("vehicle_options", [])
     if not values.get("vehicle_id") and options:
@@ -270,7 +354,14 @@ def fuel_preview(values: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         keyboard = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "cancel"}]]}
         return "\n".join(rows), keyboard
     if needed:
-        rows.append("Reply to this message with any corrections, for example:\nFuel: 12.4 gallons\nTotal: $45.39\nOdometer: 82,155\nDate: Dec 16, 2026\nStation: Shell")
+        rows.extend((
+            "Reply to this message with any corrections, one per line:",
+            "Fuel: 12.4 gallons",
+            "Total: $45.39",
+            "Odometer: 82,155",
+            "Date: Dec 16, 2026",
+            "Station: Shell",
+        ))
         keyboard = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "cancel"}]]}
         return "\n".join(rows), keyboard
     if values.get("tank") in {"full", "partial"}:
@@ -356,7 +447,7 @@ def show_odometer_draft(draft_id: str, chat_id: int, message_id: int | None = No
 
 
 # Parse receipt OCR and save the resulting fuel draft for user review.
-def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int) -> None:
+def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int, image_path: Path) -> None:
     chat_id = message["chat"]["id"]
     sender_id = message["from"]["id"]
     caption = message.get("caption", "")
@@ -364,7 +455,20 @@ def create_fuel_draft(message: dict[str, Any], ocr_text: str, update_id: int) ->
     if isinstance(message.get("message_thread_id"), int):
         values["telegram_thread_id"] = message["message_thread_id"]
     attach_vehicle_options(values)
-    draft_id = STORE.create(uuid.uuid4().hex[:24], chat_id, sender_id, "fuel", values, update_id)
+    requested_id = uuid.uuid4().hex[:24]
+    receipt_path = preserve_receipt_for_draft(image_path, requested_id)
+    values["receipt_attachment_path"] = str(receipt_path)
+    try:
+        draft_id = STORE.create(requested_id, chat_id, sender_id, "fuel", values, update_id)
+    except Exception:
+        receipt_path.unlink(missing_ok=True)
+        raise
+    # Telegram may redeliver an already-processed update after a restart. Keep the
+    # original draft's receipt and discard the redundant copy made for this replay.
+    stored = STORE.get(draft_id)
+    if stored and stored["payload"].get("receipt_attachment_path") != str(receipt_path):
+        receipt_path.unlink(missing_ok=True)
+    cleanup_receipt_files()
     show_fuel_draft(draft_id, chat_id, message.get("message_id"))
 
 
@@ -407,6 +511,15 @@ def merge_text_into_draft(message: dict[str, Any], text: str) -> bool:
         return False
     payload = draft["payload"]
     payload.update(changes)
+    # User corrections replace OCR provenance and clear any ambiguity note for that field.
+    evidence = payload.setdefault("evidence", {})
+    for key in changes:
+        evidence[key] = "Manual correction"
+    notes = payload.get("ocr_notes", {})
+    for key in changes:
+        notes.pop(key, None)
+    if not notes:
+        payload.pop("ocr_notes", None)
     if "date" in changes:
         payload.pop("date_source", None)
     STORE.update_payload(draft["id"], payload)
@@ -421,7 +534,6 @@ def lube_api() -> LubeLoggerClient:
     return LubeLoggerClient(base_url, api_key)
 
 
-# Return the configured client and validate its selected vehicle ID.
 # Create a readable vehicle name using whichever API fields are available.
 def vehicle_name(vehicle: dict[str, Any]) -> str:
     year = vehicle.get("year", "")
@@ -493,6 +605,7 @@ def process_callback(query: dict[str, Any]) -> None:
         return
     if action == "cancel":
         STORE.cancel(draft_id, sender_id, chat_id)
+        cleanup_receipt_files()
         answer_callback(query_id, "Cancelled")
         send_message(chat_id, "Draft cancelled.")
         return
@@ -506,19 +619,39 @@ def process_callback(query: dict[str, Any]) -> None:
         answer_callback(query_id, "LubeLogger is not configured")
         send_message(chat_id, "Not saved: select a vehicle and check the LubeLogger URL and API key in the stack settings.")
         return
+    receipt_path = draft["payload"].get("receipt_attachment_path")
+    if draft["kind"] == "fuel" and receipt_path:
+        try:
+            allowed_extensions = client.allowed_attachment_extensions()
+        except RuntimeError:
+            answer_callback(query_id, "LubeLogger unavailable")
+            send_message(chat_id, "Not saved: I couldn't check LubeLogger's attachment settings. The draft is still open; try again later.")
+            return
+        if "*" not in allowed_extensions and ".jpg" not in allowed_extensions:
+            answer_callback(query_id, "JPEG attachments are disabled")
+            send_message(chat_id, "Not saved: LubeLogger does not allow .jpg attachments. Enable .jpg in its allowed file extensions, then confirm this draft again.")
+            return
     claimed = STORE.claim(draft_id, sender_id, chat_id)
     if not claimed:
         answer_callback(query_id, "Draft expired or already handled")
         return
     try:
         if claimed["kind"] == "fuel":
-            result = client.add_fuel(vehicle_id, claimed["payload"], action == "full")
+            payload = claimed["payload"]
+            receipt_path = payload.get("receipt_attachment_path")
+            files: list[dict[str, str]] = []
+            if receipt_path:
+                # Upload first; the returned file reference is then attached in the
+                # same gas-record request so the saved record owns the receipt.
+                files.append(client.upload_attachment(receipt_path, "fuel-receipt.jpg"))
+            result = client.add_fuel(vehicle_id, payload, action == "full", files)
             success = isinstance(result, dict) and (result.get("success") is True or result.get("status") is True or "Gas Record Added" in str(result))
             # Successful HTTP response is still checked for an explicit failure payload.
             if isinstance(result, dict) and result.get("status") is False:
                 raise RuntimeError("LubeLogger declined the fuel record")
             STORE.finish(draft_id, "complete" if success else "uncertain")
             if success:
+                cleanup_receipt_files()
                 answer_callback(query_id, "Saved")
                 send_message(chat_id, "Fuel record saved to LubeLogger.")
             else:
@@ -584,8 +717,9 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
             chat_id,
             "Send a gas-receipt photo (in a group, tag this bot in the caption or reply to one of its messages). "
             "Include mileage as odo 82155 in the caption or a reply. Caption a dashboard photo with odo. "
-            "To edit, reply with readable lines such as Fuel: 12.4 gallons, Total: $45.39, Odometer: 82,155, Date: Dec 16, 2026. "
-            "Choose the vehicle and tank status, then confirm to save. Use /status to check settings and /vehicles to list cars.",
+            "The draft shows receipt text behind detected values. To edit, reply with lines such as Fuel: 12.4 gallons, Total: $45.39, "
+            "Odometer: 82,155, Date: Dec 16, 2026, Station: Shell. Choose the vehicle and tank status, then confirm to save. "
+            "Use /status to check settings and /vehicles to list cars.",
             message_id,
         )
         return
@@ -632,7 +766,7 @@ def handle_message(message: dict[str, Any], update_id: int) -> None:
         if is_odometer_photo(caption):
             create_odometer_draft(message, image_text, update_id)
         else:
-            create_fuel_draft(message, image_text, update_id)
+            create_fuel_draft(message, image_text, update_id, image_path)
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
         LOG.warning("Photo processing failed")
         send_message(chat_id, "I couldn't process that photo. Try a clear JPG/PNG under 10 MB.", message_id)
@@ -658,6 +792,7 @@ def main() -> None:
         time.tzset()
     poll_timeout = max(1, min(50, int(os.getenv("POLL_TIMEOUT_SECONDS", "25"))))
     STORE = DraftStore(os.getenv("DRAFT_DB_PATH", "/data/fuelscribe.sqlite3"))
+    cleanup_receipt_files()
 
     subprocess.run(["tesseract", "--version"], check=True, capture_output=True, timeout=10)
     identity = api_request("getMe")
