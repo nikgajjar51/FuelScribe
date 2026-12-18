@@ -13,7 +13,7 @@ RUN apt-get update \
 RUN pip install --no-cache-dir Pillow
 
 WORKDIR /app
-COPY app.py draft_store.py records.py /app/
+COPY app.py config.py telegram_api.py ocr.py drafts.py history.py handlers.py draft_store.py records.py /app/
 RUN mkdir -p /data \
     && chown -R fuelscribe:fuelscribe /app /data
 

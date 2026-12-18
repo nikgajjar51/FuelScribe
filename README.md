@@ -53,6 +53,20 @@ The starter uses local Tesseract OCR in the bot container, so it has no per-imag
 
 See [`docs/ocr-workflow.md`](docs/ocr-workflow.md) for the full OCR, evidence, correction, and receipt-attachment workflow.
 
+### Code map: where to read and edit the OCR
+
+The Python code is split by responsibility so the receipt-reading path is easy to follow:
+
+- [`app.py`](app.py) loads settings and runs the Telegram polling loop.
+- [`ocr.py`](ocr.py) prepares receipt images and runs Tesseract. Tune image resizing, contrast, thresholding, page modes, and OCR candidate ranking here.
+- [`records.py`](records.py) turns OCR text into fields such as date, gallons, total, and odometer. Edit its receipt parsing rules when OCR reads text correctly but assigns the wrong value to a field.
+- [`drafts.py`](drafts.py) shows the extracted value with its receipt evidence and applies your manual corrections before saving.
+- [`telegram_api.py`](telegram_api.py) handles Telegram requests, access checks, and the local receipt image lifecycle.
+- [`handlers.py`](handlers.py) routes messages, photos, and confirmation buttons; [`history.py`](history.py) formats fuel history.
+- [`config.py`](config.py) contains process-wide settings shared by these modules.
+
+For an OCR change, start in `ocr.py` if the text itself is misread, or in `records.py` if the text is right but the extracted field is wrong. The review flow in `drafts.py` is where evidence is displayed and a person can correct the result. Comments in these modules mark the image-processing choices, OCR ranking signals, and the boundary between recognition and saving.
+
 ## Security and reliability
 
 - Restrict incoming actions to the configured family group chat ID and an explicit allowlist of Telegram sender IDs.
