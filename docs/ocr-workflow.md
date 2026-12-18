@@ -1,6 +1,8 @@
 # Receipt OCR workflow
 
-This document describes the OCR and review path currently implemented by FuelScribe. OCR proposes values; a person reviews and confirms the fuel record before it is sent to LubeLogger.
+This document describes and outlines the OCR pipeline for the Gas Reciepts and Odometer Images that are sent from Telegram.
+
+In order to avoid having the user manually input mileage, fuel amount, payment totals, etc. into either LubeLogger or into Telegram, the user can send a picture and the OCR Model will extract and export the data into a field in which the FuelScribe app can write it to LubeLogger without any user intervention
 
 ## Flow
 
